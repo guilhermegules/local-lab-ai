@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "local-lab-ai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local Lab AI (LiteLLM)",
+      "options": {
+        "baseURL": "http://127.0.0.1:{{ litellm_port }}/v1",
+        "apiKey": "{{ litellm_master_key }}"
+      },
+      "models": {
+        "coder": {
+          "name": "Coder (Qwen 2.5 Coder 7B)"
+        },
+        "chat": {
+          "name": "Chat (Qwen 3 8B)"
+        }
+      }
+    }
+  },
+  "model": "local-lab-ai/coder"
+}

@@ -1,0 +1,59 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_KEEP_ALIVE={{ ollama_keep_alive }}
+      - OLLAMA_MAX_LOADED_MODELS={{ ollama_max_loaded_models }}
+      - OLLAMA_FLASH_ATTENTION={{ ollama_flash_attention }}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: litellm
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    ports:
+      - "0.0.0.0:{{ litellm_port }}:4000"
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    command:
+      - "--config"
+      - "/app/config.yaml"
+      - "--port"
+      - "4000"
+      - "--host"
+      - "0.0.0.0"
+    environment:
+      - LITELLM_MASTER_KEY={{ litellm_master_key }}
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    depends_on:
+      - litellm
+    ports:
+      - "0.0.0.0:{{ open_webui_port }}:8080"
+    volumes:
+      - open_webui_data:/app/backend/data
+    environment:
+      - OPENAI_API_BASE_URL=http://litellm:4000/v1
+      - OPENAI_API_KEY={{ litellm_master_key }}
+      - ENABLE_OLLAMA_API=False
+      - WEBUI_AUTH={{ webui_auth }}
+
+volumes:
+  ollama_data:
+  open_webui_data:

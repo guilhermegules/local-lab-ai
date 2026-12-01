@@ -1,0 +1,220 @@
+---
+- name: Provisionar servidor local de inferência LLM (Ollama + LiteLLM + Open WebUI)
+  hosts: llm_servers
+  become: true
+
+  handlers:
+    - name: Restart Docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+
+  tasks:
+    - name: Atualizar base de pacotes e instalar dependências base e NVIDIA Container Toolkit
+      community.general.pacman:
+        update_cache: true
+        name:
+          - curl
+          - gnupg
+          - ufw
+          - docker
+          - docker-compose
+          - nvidia-container-toolkit
+          - opencode
+        state: present
+
+    - name: Verificar configuração existente do daemon do Docker
+      ansible.builtin.stat:
+        path: /etc/docker/daemon.json
+      register: docker_daemon_stat
+
+    - name: Ler configuração existente do daemon do Docker
+      ansible.builtin.slurp:
+        src: /etc/docker/daemon.json
+      register: docker_daemon_content
+      when: docker_daemon_stat.stat.exists
+
+    - name: Verificar se o runtime NVIDIA já está configurado no Docker
+      ansible.builtin.set_fact:
+        nvidia_runtime_configured: >-
+          {{
+            docker_daemon_stat.stat.exists and
+            ('nvidia' in ((docker_daemon_content.content | b64decode | from_json).get('runtimes', {})))
+          }}
+
+    - name: Configurar runtime NVIDIA Container Toolkit no Docker
+      ansible.builtin.command:
+        cmd: nvidia-ctk runtime configure --runtime=docker
+      when: not nvidia_runtime_configured
+      changed_when: true
+      notify: Restart Docker
+
+    - name: Garantir que o serviço Docker esteja ativo e habilitado
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Aplicar handlers pendentes antes de subir a stack
+      ansible.builtin.meta: flush_handlers
+
+    - name: Definir política padrão de entrada do UFW como deny
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Definir política padrão de saída do UFW como allow
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Liberar SSH no UFW
+      community.general.ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+        src: "{{ lan_subnet }}"
+
+    - name: Liberar LiteLLM Proxy na rede local
+      community.general.ufw:
+        rule: allow
+        port: "{{ litellm_port | string }}"
+        proto: tcp
+        src: "{{ lan_subnet }}"
+
+    - name: Liberar Open WebUI na rede local
+      community.general.ufw:
+        rule: allow
+        port: "{{ open_webui_port | string }}"
+        proto: tcp
+        src: "{{ lan_subnet }}"
+
+    - name: Garantir que a porta 11434 do Ollama não esteja exposta no UFW
+      community.general.ufw:
+        rule: allow
+        port: "11434"
+        proto: tcp
+        src: "{{ lan_subnet }}"
+        delete: true
+
+    - name: Habilitar UFW
+      community.general.ufw:
+        state: enabled
+
+    - name: Garantir que o serviço systemd do UFW esteja ativo e habilitado
+      ansible.builtin.service:
+        name: ufw
+        state: started
+        enabled: true
+
+    - name: Criar diretório da stack LLM
+      ansible.builtin.file:
+        path: "{{ llm_stack_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Renderizar configuração do LiteLLM
+      ansible.builtin.template:
+        src: templates/litellm_config.yaml.j2
+        dest: "{{ llm_stack_dir }}/litellm_config.yaml"
+        mode: "0644"
+      register: litellm_config_template
+
+    - name: Renderizar docker-compose.yml
+      ansible.builtin.template:
+        src: templates/docker-compose.yml.j2
+        dest: "{{ llm_stack_dir }}/docker-compose.yml"
+        mode: "0644"
+      register: compose_template
+
+    - name: Subir ou atualizar stack Docker Compose
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: "{{ llm_stack_dir }}"
+      register: compose_up
+      changed_when: >-
+        compose_template.changed or
+        litellm_config_template.changed or
+        ('Started' in compose_up.stderr) or
+        ('Created' in compose_up.stderr) or
+        ('Recreated' in compose_up.stderr)
+
+    - name: Reiniciar LiteLLM se apenas litellm_config.yaml foi alterado
+      ansible.builtin.command:
+        cmd: docker compose restart litellm
+        chdir: "{{ llm_stack_dir }}"
+      when: litellm_config_template.changed and not compose_template.changed
+      changed_when: true
+
+    - name: Aguardar endpoint de saúde do Ollama dentro do container
+      ansible.builtin.command:
+        cmd: docker compose exec -T ollama ollama list
+        chdir: "{{ llm_stack_dir }}"
+      register: ollama_list
+      retries: 30
+      delay: 5
+      until: ollama_list.rc == 0
+      changed_when: false
+
+    - name: Baixar modelos configurados no Ollama
+      ansible.builtin.command:
+        cmd: "docker compose exec -T ollama ollama pull {{ item }}"
+        chdir: "{{ llm_stack_dir }}"
+      loop: "{{ ollama_models }}"
+      when:
+        - item not in ollama_list.stdout
+        - (item ~ ':latest') not in ollama_list.stdout
+      changed_when: true
+
+    - name: Criar diretório de configuração do OpenCode para o usuário
+      become: false
+      ansible.builtin.file:
+        path: "~/.config/opencode"
+        state: directory
+        mode: "0700"
+
+    - name: Renderizar configuração do OpenCode conectada ao LiteLLM local
+      become: false
+      ansible.builtin.template:
+        src: templates/opencode.json.j2
+        dest: "~/.config/opencode/opencode.json"
+        mode: "0600"
+
+    - name: Verificar se Herdr já está instalado para o usuário
+      become: false
+      ansible.builtin.stat:
+        path: "~/.local/bin/herdr"
+      register: herdr_bin
+
+    - name: Instalar Herdr (multiplexador de terminal para agentes CLI)
+      become: false
+      ansible.builtin.shell: curl -fsSL https://herdr.dev/install.sh | sh
+      args:
+        executable: /bin/bash
+      when: not herdr_bin.stat.exists
+      changed_when: true
+
+    - name: Garantir ~/.local/bin no PATH do usuário (~/.bashrc)
+      become: false
+      ansible.builtin.lineinfile:
+        path: "~/.bashrc"
+        line: 'export PATH="$HOME/.local/bin:$PATH"'
+        create: true
+        mode: "0644"
+
+    - name: Verificar se T3 Code (t3) já está instalado para o usuário
+      become: false
+      ansible.builtin.shell: export PATH="$HOME/.local/bin:$PATH" && command -v t3
+      args:
+        executable: /bin/bash
+      register: t3_bin
+      failed_when: false
+      changed_when: false
+
+    - name: Instalar T3 Code CLI (orquestrador de agentes)
+      become: false
+      ansible.builtin.shell: curl -fsSL https://t3.codes/install.sh | sh
+      args:
+        executable: /bin/bash
+      when: t3_bin.rc != 0
+      changed_when: true

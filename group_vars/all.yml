@@ -1,0 +1,28 @@
+---
+# Diretório de deploy no servidor de destino
+llm_stack_dir: /opt/local-lab-ai
+
+# Sub-rede local autorizada no firewall UFW
+lan_subnet: 192.168.1.0/24
+
+# Portas expostas no host (Ollama 11434 permanece isolado na rede Docker)
+litellm_port: 4000
+open_webui_port: 3000
+
+# Chave local do LiteLLM Proxy (altere antes de executar em produção)
+litellm_master_key: "sk-local-lab-ai-change-me"
+
+# Ajustes do Ollama para 6 GB de VRAM (GTX 1660 Super)
+ollama_keep_alive: "1h"
+ollama_max_loaded_models: 1
+ollama_flash_attention: "1"
+
+# Configurações do Open WebUI
+webui_auth: "True"
+
+# Modelos calibrados para caber 100% nos 6 GB de VRAM
+ollama_models:
+  - qwen2.5-coder:7b
+  - qwen3:8b
+  - qwen2.5-coder:3b
+  - nomic-embed-text
